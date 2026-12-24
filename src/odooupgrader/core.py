@@ -41,6 +41,7 @@ logger = logging.getLogger("odooupgrader")
 
 DATABASE = "database"
 OPENUPGRADE_URL = "https://github.com/OCA/OpenUpgrade/archive/refs/heads/{version}.tar.gz"
+OPENUPGRADELIB_URL = "https://github.com/OCA/openupgradelib/archive/refs/heads/master.tar.gz"
 SCRIPTS_DIR = "/opt/openupgrade/openupgrade_scripts/scripts"
 # Restore errors that mean missing tables or rows, as opposed to e.g. an unknown role.
 DATA_LOSS = re.compile(r"^Command was: CREATE TABLE|COPY failed for table|^CONTEXT:\s+COPY ")
@@ -266,6 +267,14 @@ class OdooUpgrader:
             " && tar -xzf /tmp/openupgrade.tar.gz -C /opt/openupgrade --strip-components=1"
             " && rm /tmp/openupgrade.tar.gz"
             " && pip3 install --no-cache-dir -r /opt/openupgrade/requirements.txt",
+            # The scripts are written against the development version of openupgradelib and may
+            # call functions that are not on PyPI yet. It is pure Python, so it only has to be
+            # found before the release installed above, which provides the dependencies.
+            f"ADD {OPENUPGRADELIB_URL} /tmp/openupgradelib.tar.gz",
+            "RUN mkdir -p /opt/openupgradelib"
+            " && tar -xzf /tmp/openupgradelib.tar.gz -C /opt/openupgradelib --strip-components=1"
+            " && rm /tmp/openupgradelib.tar.gz",
+            "ENV PYTHONPATH=/opt/openupgradelib",
         ]
         requirements = self._work_path("addons", "requirements.txt")
         if with_addons and os.path.isfile(requirements):

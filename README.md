@@ -287,6 +287,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 - 🐛 Fixed `--extra-addons` with Odoo 18.0 and later
 - 🐛 An incomplete restore is now an error instead of being ignored
 - 🐛 OpenUpgrade is no longer taken from an outdated Docker cache
+- 🐛 Fixed upgrades through 18.0, whose scripts need a newer openupgradelib than the one on PyPI
 - ⚠️ Targets before 14.0 are no longer offered, see [Supported Versions](#-supported-versions)
 - ⚠️ A database that is already at or above the target version is now an error
 

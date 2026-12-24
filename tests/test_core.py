@@ -162,3 +162,11 @@ def test_harmless_restore_errors_are_reported(upgrade, fake_docker, capsys):
     fake_docker.restore_log = ['psql:/restore/dump:9: ERROR:  role "x" does not exist']
     upgrade()
     assert 'role "x" does not exist' in capsys.readouterr().out
+
+
+def test_development_openupgradelib_takes_precedence(tmp_path):
+    upgrader = OdooUpgrader("x", "18.0")
+    upgrader.work_dir = str(tmp_path)
+    dockerfile = upgrader._dockerfile("18.0", False)
+    assert core.OPENUPGRADELIB_URL in dockerfile
+    assert "ENV PYTHONPATH=/opt/openupgradelib\n" in dockerfile
