@@ -1,0 +1,65 @@
+name: Upgrade tests
+
+# Real upgrades in Docker. The source databases are generated on the fly from the official Odoo
+# images, so nothing depends on externally hosted files and the data to expect is known.
+
+on:
+  push:
+    branches: [ "main", "dev" ]
+    paths: [ "src/**", "tests/integration/**", ".github/workflows/integration.yml" ]
+  pull_request:
+    branches: [ "main" ]
+    paths: [ "src/**", "tests/integration/**", ".github/workflows/integration.yml" ]
+  schedule:
+    # OpenUpgrade and the Odoo images change without any commit here.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  upgrade:
+    name: ${{ matrix.source }} -> ${{ matrix.target }} (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Fails until OpenUpgrade publishes the scripts for this target: show it, do not block on it.
+    continue-on-error: ${{ matrix.experimental || false }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The migration runs in containers, so the host Python version is irrelevant here.
+        include:
+          - { source: "14.0", target: "15.0", format: zip }
+          - { source: "15.0", target: "16.0", format: dump }
+          - { source: "16.0", target: "17.0", format: zip, args: --neutralize }
+          - { source: "17.0", target: "18.0", format: dump }
+          - { source: "18.0", target: "19.0", format: zip }
+          - { source: "14.0", target: "19.0", format: zip, args: --checkpoints }
+          - { source: "19.0", target: "20.0", format: zip, experimental: true }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: pip install .
+      - name: Create the source database
+        run: bash tests/integration/make_fixture.sh ${{ matrix.source }} ${{ matrix.format }} source.${{ matrix.format }}
+      - name: Upgrade
+        run: >
+          odooupgrader --source source.${{ matrix.format }} --version ${{ matrix.target }}
+          --verbose --log-file output.log ${{ matrix.args }}
+      - name: Verify the result
+        run: bash tests/integration/verify_package.sh output ${{ matrix.target }} ${{ matrix.format }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-${{ matrix.source }}-${{ matrix.target }}
+          path: |
+            output.log
+            output/odoo.log
+            output/report.json
