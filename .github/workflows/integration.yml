@@ -55,6 +55,15 @@ jobs:
           --verbose --log-file output.log ${{ matrix.args }}
       - name: Verify the result
         run: bash tests/integration/verify_package.sh output ${{ matrix.target }} ${{ matrix.format }}
+      - name: Explain the failure
+        if: failure()
+        run: |
+          if [ -f output/report.json ]; then
+            jq -r '"::error::" + (.error // "no error reported" | gsub("\n"; "%0A"))' output/report.json
+          fi
+          if [ -f output/odoo.log ]; then
+            grep -E '^[A-Za-z_.]*(Error|Exception):' output/odoo.log | tail -n 3 | sed 's/^/::error::/' || true
+          fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:

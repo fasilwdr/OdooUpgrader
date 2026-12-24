@@ -5,7 +5,7 @@ import sys
 import pytest
 from click.testing import CliRunner
 
-from odooupgrader import UpgradeError, __version__, cli
+from odooupgrader import UpgradeError, __version__, cli, docker
 
 
 @pytest.fixture(autouse=True)
@@ -43,13 +43,12 @@ def test_module_entry_point():
     assert __version__ in result.stdout
 
 
-def test_missing_docker_is_reported(tmp_path, backup):
-    result = subprocess.run(
-        [sys.executable, "-m", "odooupgrader", "--source", str(backup), "--version", "18.0"],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-        env={"PATH": "", "SYSTEMROOT": "C:\\Windows"},
-    )
-    assert result.returncode == 1
-    assert "Docker was not found" in result.stderr
+def test_missing_docker_is_reported(monkeypatch, backup):
+    def not_found(*args, **kwargs):
+        raise FileNotFoundError
+
+    # Not by emptying PATH: Windows also searches System32, where docker.exe may be.
+    monkeypatch.setattr(docker.subprocess, "run", not_found)
+    result = CliRunner().invoke(cli.main, ["--source", str(backup), "--version", "18.0"])
+    assert result.exit_code == 1
+    assert "Docker was not found" in result.output
