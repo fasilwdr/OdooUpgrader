@@ -1,0 +1,55 @@
+import logging
+import subprocess
+import sys
+
+import pytest
+from click.testing import CliRunner
+
+from odooupgrader import UpgradeError, __version__, cli
+
+
+@pytest.fixture(autouse=True)
+def reset_logger():
+    logger = logging.getLogger("odooupgrader")
+    handlers = list(logger.handlers)
+    yield
+    for handler in set(logger.handlers) - set(handlers):
+        logger.removeHandler(handler)
+        handler.close()
+    logger.propagate = True
+
+
+@pytest.mark.parametrize(
+    "error, code", [(None, 0), (UpgradeError("boom [/x]"), 1), (KeyboardInterrupt(), 130)]
+)
+def test_exit_codes(monkeypatch, tmp_path, error, code):
+    def run(self):
+        if error:
+            raise error
+
+    monkeypatch.setattr(cli.OdooUpgrader, "run", run)
+    log = tmp_path / "x.log"
+    args = ["--source", "x", "--version", "20.0", "--log-file", str(log)]
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == code
+    if code == 1:
+        assert "boom [/x]" in log.read_text()
+
+
+def test_module_entry_point():
+    result = subprocess.run(
+        [sys.executable, "-m", "odooupgrader", "-V"], capture_output=True, text=True, check=True
+    )
+    assert __version__ in result.stdout
+
+
+def test_missing_docker_is_reported(tmp_path, backup):
+    result = subprocess.run(
+        [sys.executable, "-m", "odooupgrader", "--source", str(backup), "--version", "18.0"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={"PATH": "", "SYSTEMROOT": "C:\\Windows"},
+    )
+    assert result.returncode == 1
+    assert "Docker was not found" in result.stderr
