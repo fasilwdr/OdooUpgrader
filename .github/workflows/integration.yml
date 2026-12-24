@@ -27,7 +27,7 @@ jobs:
     name: ${{ matrix.source }} -> ${{ matrix.target }} (${{ matrix.format }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Fails until OpenUpgrade publishes the scripts for this target: show it, do not block on it.
+    # OpenUpgrade is still working on this target: show its failures, do not block on them.
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
@@ -50,10 +50,23 @@ jobs:
       - name: Create the source database
         run: bash tests/integration/make_fixture.sh ${{ matrix.source }} ${{ matrix.format }} source.${{ matrix.format }}
       - name: Upgrade
-        run: >
-          odooupgrader --source source.${{ matrix.format }} --version ${{ matrix.target }}
-          --verbose --log-file output.log ${{ matrix.args }}
+        id: upgrade
+        env:
+          EXPERIMENTAL: ${{ matrix.experimental || false }}
+        run: |
+          code=0
+          odooupgrader --source source.${{ matrix.format }} --version ${{ matrix.target }} \
+            --verbose --log-file output.log ${{ matrix.args }} || code=$?
+          # Refusing a target without published scripts is what the tool has to do.
+          if [ "$code" -ne 0 ] && [ "$EXPERIMENTAL" = true ] &&
+            grep -q "OpenUpgrade cannot upgrade databases to ${{ matrix.target }} yet" output/report.json; then
+            echo "::notice::OpenUpgrade has not published the ${{ matrix.target }} scripts yet, and the tool refused the upgrade as it should."
+            echo "refused=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$code"
       - name: Verify the result
+        if: steps.upgrade.outputs.refused != 'true'
         run: bash tests/integration/verify_package.sh output ${{ matrix.target }} ${{ matrix.format }}
       - name: Explain the failure
         if: failure()
