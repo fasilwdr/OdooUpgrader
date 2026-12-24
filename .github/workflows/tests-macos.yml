@@ -1,0 +1,37 @@
+name: Tests on macOS
+
+# Apart from the other tests, because GitHub regularly has no macOS runner available. It cancels
+# the job after 15 minutes then, which would fail the whole run without any test having failed.
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: macOS - Py${{ matrix.python-version }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ "3.9", "3.14" ]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install . pytest
+      - run: odooupgrader --help
+      - run: pytest

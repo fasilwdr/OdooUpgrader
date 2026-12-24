@@ -42,10 +42,6 @@ jobs:
           - { os: ubuntu-latest, python-version: "3.9" }
         include:
           - { os: ubuntu-24.04, python-version: "3.9" }
-          # Only the oldest and newest version: macOS runners are scarce, and a job that gets
-          # none fails the run.
-          - { os: macos-latest, python-version: "3.9" }
-          - { os: macos-latest, python-version: "3.14" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
