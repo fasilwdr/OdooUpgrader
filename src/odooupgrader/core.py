@@ -1,712 +1,547 @@
-import os
-import shutil
-import subprocess
-import sys
-import time
-import zipfile
+import json
 import logging
-from typing import Optional, List
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+import zipfile
+from collections import deque
+from datetime import datetime, timezone
+from typing import IO, Any, Deque, Dict, List, Optional
 
-import requests
-from packaging import version
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeElapsedColumn
+from rich.markup import escape
+
+from . import docker
+from .addons import prepare_addons
+from .errors import UpgradeError
+from .source import (
+    CHUNK_SIZE,
+    DatabaseSource,
+    check_accessible,
+    download,
+    is_url,
+    open_source,
+    redact_url,
+)
+from .versions import (
+    EXPERIMENTAL_VERSIONS,
+    MIN_NEUTRALIZE_MAJOR,
+    MIN_SOURCE_MAJOR,
+    TARGET_VERSIONS,
+    parse_major,
+    resolve_postgres_version,
+)
 
 console = Console()
 logger = logging.getLogger("odooupgrader")
 
+DATABASE = "database"
+OPENUPGRADE_URL = "https://github.com/OCA/OpenUpgrade/archive/refs/heads/{version}.tar.gz"
+OPENUPGRADELIB_URL = "https://github.com/OCA/openupgradelib/archive/refs/heads/master.tar.gz"
+SCRIPTS_DIR = "/opt/openupgrade/openupgrade_scripts/scripts"
+# Restore errors that mean missing tables or rows, as opposed to e.g. an unknown role.
+DATA_LOSS = re.compile(r"^Command was: CREATE TABLE|COPY failed for table|^CONTEXT:\s+COPY ")
+LOG_LEVEL = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ \d+ (WARNING|ERROR|CRITICAL) ")
+
+# The database is a throwaway copy, so crash safety is traded for speed.
+POSTGRES_SETTINGS = [
+    "fsync=off",
+    "synchronous_commit=off",
+    "full_page_writes=off",
+    "shared_buffers=256MB",
+    "maintenance_work_mem=256MB",
+    "max_wal_size=4GB",
+]
+
 
 class OdooUpgrader:
-    VALID_VERSIONS = ["10.0", "11.0", "12.0", "13.0", "14.0", "15.0", "16.0", "17.0", "18.0", "19.0"]
+    VALID_VERSIONS = TARGET_VERSIONS
 
-    def __init__(self, source: str, target_version: str, extra_addons: Optional[str] = None, verbose: bool = False,
-                 postgres_version: str = "13"):
+    def __init__(
+        self,
+        source: str,
+        target_version: str,
+        extra_addons: Optional[str] = None,
+        verbose: bool = False,
+        postgres_version: Optional[str] = None,
+        output_dir: str = "output",
+        checkpoints: bool = False,
+        neutralize: bool = False,
+    ):
         self.source = source
         self.target_version = target_version
         self.extra_addons = extra_addons
         self.verbose = verbose
         self.postgres_version = postgres_version
-        self.cwd = os.getcwd()
-        self.source_dir = os.path.join(self.cwd, 'source')
-        self.output_dir = os.path.join(self.cwd, 'output')
-        self.filestore_dir = os.path.join(self.output_dir, 'filestore')
-        self.custom_addons_dir = os.path.join(self.output_dir, 'custom_addons')
-        self.compose_cmd = self._get_docker_compose_cmd()
+        self.output_dir = os.path.abspath(output_dir)
+        self.checkpoints = checkpoints
+        self.neutralize = neutralize
 
-    def _run_cmd(self, cmd: List[str], check: bool = True, capture_output: bool = False) -> subprocess.CompletedProcess:
-        """Executes a subprocess command and logs it."""
-        cmd_str = " ".join(cmd)
-        logger.debug(f"Executing: {cmd_str}")
+        # Unique names, so that several upgrades can run side by side.
+        run_id = uuid.uuid4().hex[:8]
+        self.network = f"odooupgrader-{run_id}"
+        self.db_container = f"odooupgrader-{run_id}-db"
+        self.odoo_container = f"odooupgrader-{run_id}-odoo"
+        self.db_volume = f"odooupgrader-{run_id}-data"
 
-        try:
-            result = subprocess.run(
-                cmd,
-                check=check,
-                text=True,
-                capture_output=capture_output
+        self.custom_modules: List[str] = []
+        self.work_dir = ""
+        self.last_image = ""
+        self.report: Dict[str, Any] = {}
+
+    # Output helpers
+
+    def _say(self, message: str, style: str = "blue", level: int = logging.INFO) -> None:
+        console.print(f"[{style}]{escape(message)}[/{style}]")
+        logger.log(level, message)
+
+    def _warn(self, message: str) -> None:
+        self._say(f"Warning: {message}", "yellow", logging.WARNING)
+
+    def _work_path(self, *parts: str) -> str:
+        return os.path.join(self.work_dir, *parts)
+
+    @property
+    def log_path(self) -> str:
+        return os.path.join(self.output_dir, "odoo.log")
+
+    # Preparation
+
+    def validate(self) -> None:
+        """Every check that can fail before doing any real work."""
+        if self.target_version not in self.VALID_VERSIONS:
+            raise UpgradeError(
+                f"Invalid target version {self.target_version}. "
+                f"Supported: {', '.join(self.VALID_VERSIONS)}"
             )
-            if capture_output and result.stdout:
-                logger.debug(f"Command Output: {result.stdout.strip()}")
-            return result
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Command failed: {cmd_str}")
-            if capture_output and e.stderr:
-                logger.error(f"Error output: {e.stderr.strip()}")
-            raise
-
-    def _get_docker_compose_cmd(self) -> List[str]:
-        """Determines if 'docker compose' or 'docker-compose' is available."""
-        try:
-            subprocess.run(["docker", "compose", "version"], check=True, capture_output=True)
-            return ["docker", "compose"]
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            try:
-                subprocess.run(["docker-compose", "--version"], check=True, capture_output=True)
-                return ["docker-compose"]
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                return ["docker", "compose"]
-
-    def _cleanup_dir(self, path: str):
-        """Safely removes a directory."""
-        if os.path.exists(path):
-            try:
-                shutil.rmtree(path)
-                logger.debug(f"Removed directory: {path}")
-            except Exception as e:
-                msg = f"Warning: Could not remove {path}: {e}"
-                console.print(f"[yellow]{msg}[/yellow]")
-                logger.warning(msg)
-
-    def validate_source_accessibility(self):
-        """Checks if source file or URL is valid using Requests."""
-        console.print("[blue]Validating source accessibility...[/blue]")
-        logger.info(f"Validating source: {self.source}")
-
-        if self.source.startswith("http://") or self.source.startswith("https://"):
-            try:
-                with requests.get(self.source, stream=True, timeout=30) as response:
-                    response.raise_for_status()
-                console.print("[green]Source URL is accessible.[/green]")
-            except requests.RequestException as e:
-                console.print(f"[bold red]Error:[/bold red] Source URL is not accessible: {e}")
-                logger.error(f"Source URL invalid: {e}")
-                sys.exit(1)
-        else:
-            if not os.path.exists(self.source):
-                console.print(f"[bold red]Error:[/bold red] Source file not found: {self.source}")
-                logger.error(f"Source file not found: {self.source}")
-                sys.exit(1)
-            console.print("[green]Source file exists.[/green]")
-
+        if self.neutralize and parse_major(self.target_version) < MIN_NEUTRALIZE_MAJOR:
+            raise UpgradeError(f"--neutralize requires a target of {MIN_NEUTRALIZE_MAJOR}.0+.")
+        # Reject an impossible --postgres-version now rather than after the download.
+        resolve_postgres_version(self.postgres_version, self.target_version)
+        docker.check_available()
+        self._say("Validating source accessibility...")
+        check_accessible(self.source, "Source")
         if self.extra_addons:
-            console.print("[blue]Validating extra addons...[/blue]")
-            if "://" in self.extra_addons:
-                if not (self.extra_addons.startswith("http://") or self.extra_addons.startswith("https://")):
-                    console.print(
-                        f"[bold red]Error:[/bold red] Invalid protocol for addons URL. Only http/https supported.")
-                    sys.exit(1)
+            check_accessible(self.extra_addons, "Extra addons")
+        if self.target_version in EXPERIMENTAL_VERSIONS:
+            self._warn(
+                f"support for {self.target_version} is experimental: OpenUpgrade's migration "
+                "scripts for it are incomplete. Do not use the result in production."
+            )
 
-                try:
-                    with requests.head(self.extra_addons, timeout=30, allow_redirects=True) as response:
-                        if response.status_code >= 400:
-                            raise requests.RequestException("Status code error")
-                except requests.RequestException:
-                    console.print(f"[bold red]Error:[/bold red] Extra addons URL is not accessible.")
-                    logger.error("Extra addons URL invalid")
-                    sys.exit(1)
-            else:
-                if not os.path.exists(self.extra_addons):
-                    console.print(f"[bold red]Error:[/bold red] Extra addons path not found: {self.extra_addons}")
-                    logger.error(f"Extra addons path not found: {self.extra_addons}")
-                    sys.exit(1)
+    def prepare_environment(self) -> None:
+        """Create the output folder and a private work folder inside it."""
+        os.makedirs(self.output_dir, exist_ok=True)
+        self.work_dir = tempfile.mkdtemp(prefix=".work-", dir=self.output_dir)
+        for name in ("source", "filestore", "addons", "build"):
+            os.mkdir(self._work_path(name))
+        open(self.log_path, "w").close()
 
-    def prepare_environment(self):
-        """Creates necessary directories and cleans old data."""
-        logger.info("Preparing environment directories...")
-        self._cleanup_dir(self.source_dir)
-        self._cleanup_dir(self.output_dir)
-
-        os.makedirs(self.source_dir, exist_ok=True)
-        os.makedirs(self.filestore_dir, exist_ok=True)
-        os.makedirs(self.custom_addons_dir, exist_ok=True)
-
-        if sys.platform != "win32":
-            try:
-                os.chmod(self.output_dir, 0o777)
-                for root, dirs, files in os.walk(self.output_dir):
-                    for d in dirs:
-                        os.chmod(os.path.join(root, d), 0o777)
-                    for f in files:
-                        os.chmod(os.path.join(root, f), 0o777)
-            except Exception as e:
-                logger.warning(f"Could not set broad permissions on output dir: {e}")
-
-    def download_file(self, url: str, dest_path: str, description: str = "Downloading..."):
-        """Generic download helper."""
-        logger.info(f"Downloading {url} to {dest_path}")
-        try:
-            with requests.get(url, stream=True, timeout=60) as response:
-                response.raise_for_status()
-                total_size = int(response.headers.get("Content-Length", 0))
-
-                with Progress(
-                        SpinnerColumn(),
-                        TextColumn("[progress.description]{task.description}"),
-                        BarColumn(),
-                        TaskProgressColumn(),
-                        "•",
-                        TimeElapsedColumn(),
-                        console=console
-                ) as progress:
-                    task = progress.add_task(f"[cyan]{description}", total=total_size)
-                    with open(dest_path, "wb") as f:
-                        for chunk in response.iter_content(chunk_size=8192):
-                            f.write(chunk)
-                            progress.update(task, advance=len(chunk))
-        except requests.RequestException as e:
-            console.print(f"[bold red]Download failed:[/bold red] {e}")
-            logger.error(f"Download failed: {e}")
-            sys.exit(1)
-
-    def download_or_copy_source(self) -> str:
-        """Downloads file from URL using Requests with Rich progress bar."""
-        target_path = ""
-        if self.source.startswith("http://") or self.source.startswith("https://"):
-            filename = os.path.basename(self.source.split("?")[0]) or "downloaded_db.dump"
-            target_path = os.path.join(self.cwd, filename)
-            self.download_file(self.source, target_path, "Downloading source DB...")
+    def prepare_source(self) -> DatabaseSource:
+        path = self.source
+        if is_url(path):
+            path = self._work_path("download")
+            download(self.source, path, "Downloading source database", console)
+        self._say("Reading source database...")
+        source = open_source(path, self._work_path("source"))
+        if is_url(self.source) and source.dump_path != path:
+            os.remove(path)
+        if source.filestore:
+            os.rmdir(self._work_path("filestore"))
+            shutil.move(source.filestore, self._work_path("filestore"))
         else:
-            target_path = self.source
-        return target_path
+            self._warn("the source has no filestore, attachments will be missing.")
+        return source
 
-    def process_extra_addons(self):
-        """Downloads, copies, and extracts extra addons to output/custom_addons."""
-        if not self.extra_addons:
-            return
+    # Database
 
-        console.print("[blue]Processing custom addons...[/blue]")
-        logger.info("Processing custom addons...")
+    def start_database(self, source: DatabaseSource) -> None:
+        postgres = resolve_postgres_version(
+            self.postgres_version, self.target_version, source.postgres_major
+        )
+        self.report["postgres_version"] = postgres
+        self._say(f"Starting PostgreSQL {postgres}...")
+        # A dump may need a newer minor release than the image cached locally, if any.
+        docker.run("pull", "--quiet", f"postgres:{postgres}", check=False)
+        docker.run("network", "create", self.network)
+        settings = [arg for setting in POSTGRES_SETTINGS for arg in ("-c", setting)]
+        docker.run(
+            "run", "--detach", "--name", self.db_container, "--network", self.network,
+            "--shm-size", "256m",
+            "--env", f"POSTGRES_DB={DATABASE}",
+            "--env", "POSTGRES_USER=odoo",
+            "--env", "POSTGRES_PASSWORD=odoo",
+            # PostgreSQL 18 images moved the data directory; this layout suits them all.
+            "--env", "PGDATA=/var/lib/postgresql/pgdata",
+            "--mount", f"type=volume,source={self.db_volume},target=/var/lib/postgresql",
+            *docker.bind(os.path.realpath(source.dump_path), "/restore/dump", readonly=True),
+            f"postgres:{postgres}", *settings,
+        )  # fmt: skip
+        self.wait_for_db()
 
-        if self.extra_addons.startswith("http://") or self.extra_addons.startswith("https://"):
-            zip_path = os.path.join(self.source_dir, "addons.zip")
-            self.download_file(self.extra_addons, zip_path, "Downloading extra addons...")
-            try:
-                with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                    zip_ref.extractall(self.custom_addons_dir)
-                os.remove(zip_path)
-            except zipfile.BadZipFile:
-                console.print("[bold red]Error:[/bold red] Downloaded addons file is not a valid zip.")
-                logger.error("Invalid addons zip file")
-                sys.exit(1)
-
-        elif os.path.isfile(self.extra_addons) and self.extra_addons.lower().endswith('.zip'):
-            try:
-                with zipfile.ZipFile(self.extra_addons, 'r') as zip_ref:
-                    zip_ref.extractall(self.custom_addons_dir)
-            except zipfile.BadZipFile:
-                console.print("[bold red]Error:[/bold red] Addons file is not a valid zip.")
-                sys.exit(1)
-
-        elif os.path.isdir(self.extra_addons):
-            try:
-                shutil.copytree(self.extra_addons, self.custom_addons_dir, dirs_exist_ok=True)
-            except Exception as e:
-                console.print(f"[bold red]Error:[/bold red] Failed to copy local addons: {e}")
-                sys.exit(1)
-
-        # Handle directory nesting (common in GitHub downloads), ignoring hidden files
-        items = [i for i in os.listdir(self.custom_addons_dir) if not i.startswith('.')]
-        if len(items) == 1:
-            single_item_path = os.path.join(self.custom_addons_dir, items[0])
-            if os.path.isdir(single_item_path):
-                sub_items = os.listdir(single_item_path)
-                is_module = any(x in sub_items for x in ['__manifest__.py', '__openerp__.py'])
-
-                if not is_module:
-                    logger.info(f"Detected wrapper directory '{items[0]}'. Flattening structure...")
-                    for sub in sub_items:
-                        src_sub = os.path.join(single_item_path, sub)
-                        dst_sub = os.path.join(self.custom_addons_dir, sub)
-                        if not os.path.exists(dst_sub):
-                            shutil.move(src_sub, dst_sub)
-                    try:
-                        os.rmdir(single_item_path)
-                    except OSError:
-                        pass
-
-        # Check for flat structure (single module at root)
-        items = os.listdir(self.custom_addons_dir)
-        has_manifest = any(x in items for x in ['__manifest__.py', '__openerp__.py'])
-
-        if has_manifest:
-            logger.info("Detected flat addon structure. Reorganizing...")
-            sub_folder_name = "downloaded_module"
-            sub_folder_path = os.path.join(self.custom_addons_dir, sub_folder_name)
-            os.makedirs(sub_folder_path, exist_ok=True)
-
-            for item in items:
-                src = os.path.join(self.custom_addons_dir, item)
-                dst = os.path.join(sub_folder_path, item)
-                if src != sub_folder_path:
-                    shutil.move(src, dst)
-
-        # Ensure requirements.txt exists
-        req_path = os.path.join(self.custom_addons_dir, "requirements.txt")
-        if not os.path.exists(req_path):
-            with open(req_path, "w") as f:
-                f.write("")
-        elif os.path.getsize(req_path) == 0:
-            logger.warning("Empty requirements.txt found in custom addons.")
-
-        # Standardize permissions for Docker compatibility
-        logger.info("Standardizing addon permissions...")
-        for root, dirs, files in os.walk(self.custom_addons_dir):
-            for d in dirs:
-                try:
-                    os.chmod(os.path.join(root, d), 0o755)
-                except Exception:
-                    pass
-            for f in files:
-                try:
-                    if f.endswith('.sh'):
-                        os.chmod(os.path.join(root, f), 0o755)
-                    else:
-                        os.chmod(os.path.join(root, f), 0o644)
-                except Exception:
-                    pass
-
-        console.print("[green]Custom addons prepared.[/green]")
-
-    def _get_custom_module_names(self) -> str:
-        """Scans the custom_addons_dir for valid Odoo modules and returns a comma-separated string."""
-        if not self.extra_addons or not os.path.exists(self.custom_addons_dir):
-            return ""
-
-        modules = []
-        for item in os.listdir(self.custom_addons_dir):
-            item_path = os.path.join(self.custom_addons_dir, item)
-            if os.path.isdir(item_path):
-                if (os.path.exists(os.path.join(item_path, '__manifest__.py')) or
-                        os.path.exists(os.path.join(item_path, '__openerp__.py'))):
-                    modules.append(item)
-
-        if modules:
-            return "," + ",".join(modules)
-        return ""
-
-    def process_source_file(self, filepath: str) -> str:
-        """Extracts ZIP or prepares DUMP file."""
-        ext = os.path.splitext(filepath)[1].lower()
-
-        if ext == '.zip':
-            console.print("[blue]Extracting ZIP file...[/blue]")
-            logger.info("Extracting ZIP file...")
-            with zipfile.ZipFile(filepath, 'r') as zip_ref:
-                zip_ref.extractall(self.source_dir)
-            return "ZIP"
-        else:
-            console.print("[blue]Processing DUMP file...[/blue]")
-            logger.info("Processing DUMP file...")
-            shutil.copy2(filepath, os.path.join(self.source_dir, "database.dump"))
-            return "DUMP"
-
-    def create_db_compose_file(self):
-        """Generates the docker-compose file for the database."""
-        content = f"""
-services:
-  db-odooupgrade:
-    container_name: db-odooupgrade
-    image: postgres:{self.postgres_version}
-    environment:
-      - POSTGRES_DB=odoo
-      - POSTGRES_PASSWORD=odoo
-      - POSTGRES_USER=odoo
-    networks:
-      - odooupgrade-connection
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    restart: unless-stopped
-
-networks:
-  odooupgrade-connection:
-    driver: bridge
-    name: odooupgrade-connection
-
-volumes:
-  postgres_data:
-"""
-        with open("db-composer.yml", "w", newline='\n') as f:
-            f.write(content.strip())
-
-    def wait_for_db(self):
-        """Waits until Postgres is ready."""
-        console.print("[yellow]Waiting for database to be ready...[/yellow]")
-        max_retries = 30
-        cmd = ["docker", "exec", "db-odooupgrade", "pg_isready", "-U", "odoo", "-d", "odoo"]
-
-        for _ in range(max_retries):
-            try:
-                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                console.print("[green]Database is ready.[/green]")
+    def wait_for_db(self, timeout: int = 120) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            # Over TCP on purpose: while initialising, the image runs a temporary server
+            # that only listens on the Unix socket and is about to be shut down.
+            ready = docker.run(
+                "exec", self.db_container,
+                "pg_isready", "-h", "127.0.0.1", "-U", "odoo", "-d", DATABASE,
+                check=False,
+            )  # fmt: skip
+            if ready.returncode == 0:
                 return
-            except subprocess.CalledProcessError:
-                time.sleep(2)
+            if docker.is_running(self.db_container) is False:
+                break
+            time.sleep(1)
+        logs = docker.run("logs", "--tail", "20", self.db_container, check=False)
+        raise UpgradeError(f"PostgreSQL failed to start:\n{logs.stdout}{logs.stderr}".strip())
 
-        console.print("[bold red]Database failed to start.[/bold red]")
-        sys.exit(1)
+    def _query(self, sql: str) -> str:
+        return docker.run(
+            "exec", self.db_container, "psql", "-U", "odoo", "-d", DATABASE, "-tAc", sql
+        ).stdout.strip()
 
-    def restore_database(self, file_type: str):
-        """Restores the database dump."""
-        console.print("[blue]Restoring database...[/blue]")
-        logger.info("Restoring database...")
+    def restore_database(self, source: DatabaseSource) -> None:
+        self._say("Restoring database...")
+        if source.is_archive:
+            jobs = str(min(4, os.cpu_count() or 1))
+            cmd = ["pg_restore", "--no-owner", "--no-privileges", "--jobs", jobs]
+            target = ["/restore/dump"]
+        else:
+            cmd = ["psql", "--quiet", "--no-psqlrc", "--output", "/dev/null"]
+            target = ["--file", "/restore/dump"]
 
-        self._run_cmd(["docker", "exec", "db-odooupgrade", "createdb", "-U", "odoo", "database"], check=False)
+        errors: Deque[str] = deque(maxlen=10)
+        data_loss: List[str] = []
 
-        if file_type == "ZIP":
-            dump_path = os.path.join(self.source_dir, "dump.sql")
-            if not os.path.exists(dump_path):
-                found_sql = [f for f in os.listdir(self.source_dir) if f.endswith('.sql')]
-                if found_sql:
-                    dump_path = os.path.join(self.source_dir, found_sql[0])
-                else:
-                    console.print("[bold red]No dump.sql found inside ZIP.[/bold red]")
-                    sys.exit(1)
+        def on_line(line: str) -> None:
+            logger.debug(line)
+            if "ERROR:" in line or "error:" in line:
+                errors.append(line)
+            if DATA_LOSS.search(line) and not data_loss:
+                data_loss.extend([*errors][-1:] + [line])
 
-            src_filestore = os.path.join(self.source_dir, "filestore")
-            if os.path.exists(src_filestore):
-                try:
-                    shutil.copytree(src_filestore, self.filestore_dir, dirs_exist_ok=True)
-                    if sys.platform != "win32":
-                        try:
-                            os.chmod(self.filestore_dir, 0o777)
-                            for root, dirs, files in os.walk(self.filestore_dir):
-                                for d in dirs:
-                                    os.chmod(os.path.join(root, d), 0o777)
-                                for f in files:
-                                    os.chmod(os.path.join(root, f), 0o777)
-                        except Exception as e:
-                            logger.warning(f"Failed to set filestore permissions: {e}")
-                except Exception as e:
-                    logger.warning(f"Failed to copy filestore: {e}")
-
-            self._run_cmd(["docker", "cp", dump_path, "db-odooupgrade:/tmp/dump.sql"])
-            self._run_cmd(["docker", "exec", "-i", "db-odooupgrade", "psql", "-U", "odoo", "-d", "database", "-f",
-                           "/tmp/dump.sql"], capture_output=True)
-
-        elif file_type == "DUMP":
-            dump_path = os.path.join(self.source_dir, "database.dump")
-            self._run_cmd(["docker", "cp", dump_path, "db-odooupgrade:/tmp/database.dump"])
-
-            cmd = [
-                "docker", "exec", "db-odooupgrade", "pg_restore",
-                "-U", "odoo", "-d", "database",
-                "--no-owner", "--no-privileges", "--clean", "--if-exists",
-                "--disable-triggers", "--single-transaction",
-                "/tmp/database.dump"
-            ]
-            self._run_cmd(cmd, check=False)
+        # Dumps often refer to roles or settings unknown to this server. That is harmless,
+        # so other errors are only reported.
+        code = docker.stream(
+            "exec", self.db_container, *cmd, "-U", "odoo", "-d", DATABASE, *target,
+            on_line=on_line,
+        )  # fmt: skip
+        if data_loss:
+            raise UpgradeError(
+                "The database could not be restored completely:\n"
+                + "\n".join(data_loss)
+                + "\nIf the dump comes from a newer PostgreSQL, set --postgres-version."
+            )
+        details = "\n".join(errors)
+        if self._query("SELECT to_regclass('public.ir_module_module')") == "":
+            raise UpgradeError(f"The source is not a restorable Odoo database.\n{details}".strip())
+        if code != 0 or errors:
+            self._warn(f"the restore reported errors, last ones:\n{details}")
 
     def get_current_version(self) -> str:
-        """Queries the database to find the current Odoo version."""
-        queries = [
-            "SELECT latest_version FROM ir_module_module WHERE name = 'base' AND state = 'installed';",
-            "SELECT value FROM ir_config_parameter WHERE key = 'database.latest_version';",
-            "SELECT latest_version FROM ir_module_module WHERE name = 'base' ORDER BY id DESC LIMIT 1;"
+        version = self._query("SELECT latest_version FROM ir_module_module WHERE name = 'base'")
+        if not version:
+            raise UpgradeError("Could not determine the database version.")
+        return version
+
+    # Upgrade
+
+    def _dockerfile(self, version: str, with_addons: bool) -> str:
+        # ADD revalidates the download on every build, whereas a cached `RUN git clone` would
+        # keep serving an old OpenUpgrade. It also avoids apt, whose repositories are gone for
+        # the Debian releases behind the oldest images.
+        # Not in /mnt/extra-addons: the image declares it as a volume, and the classic builder
+        # discards what is written to a volume.
+        lines = [
+            f"FROM odoo:{version}",
+            "USER root",
+            "ENV PIP_BREAK_SYSTEM_PACKAGES=1",
+            f"ADD {OPENUPGRADE_URL.format(version=version)} /tmp/openupgrade.tar.gz",
+            "RUN mkdir -p /opt/openupgrade"
+            " && tar -xzf /tmp/openupgrade.tar.gz -C /opt/openupgrade --strip-components=1"
+            " && rm /tmp/openupgrade.tar.gz"
+            " && pip3 install --no-cache-dir -r /opt/openupgrade/requirements.txt",
+            # The scripts are written against the development version of openupgradelib and may
+            # call functions that are not on PyPI yet. It is pure Python, so it only has to be
+            # found before the release installed above, which provides the dependencies.
+            f"ADD {OPENUPGRADELIB_URL} /tmp/openupgradelib.tar.gz",
+            "RUN mkdir -p /opt/openupgradelib"
+            " && tar -xzf /tmp/openupgradelib.tar.gz -C /opt/openupgradelib --strip-components=1"
+            " && rm /tmp/openupgradelib.tar.gz",
+            "ENV PYTHONPATH=/opt/openupgradelib",
         ]
+        requirements = self._work_path("addons", "requirements.txt")
+        if with_addons and os.path.isfile(requirements):
+            shutil.copy(requirements, self._work_path("build", "requirements.txt"))
+            with open(requirements, encoding="utf-8", errors="replace") as f:
+                if "git+" in f.read():
+                    lines.append("RUN apt-get update && apt-get install -y git")
+            lines.append("COPY requirements.txt /tmp/requirements.txt")
+            lines.append("RUN pip3 install --no-cache-dir -r /tmp/requirements.txt")
+        lines.append("USER odoo")
+        return "\n".join(lines) + "\n"
 
-        for q in queries:
-            cmd = ["docker", "exec", "-i", "db-odooupgrade", "psql", "-U", "odoo", "-d", "database", "-t", "-A", "-c",
-                   q]
-            try:
-                res = self._run_cmd(cmd, check=False, capture_output=True)
-                ver = res.stdout.strip()
-                if ver:
-                    return ver
-            except Exception:
-                continue
-        return ""
+    def build_image(self, version: str, with_addons: bool) -> str:
+        build_dir = self._work_path("build")
+        with open(os.path.join(build_dir, "Dockerfile"), "w", newline="\n") as f:
+            f.write(self._dockerfile(version, with_addons))
+        image_id_file = self._work_path("image-id")
+        tail: Deque[str] = deque(maxlen=30)
 
-    def get_version_info(self, ver_str: str) -> version.Version:
-        """Parses version string securely using packaging.version."""
+        def on_line(line: str) -> None:
+            tail.append(line)
+            self._container_line(line)
+
+        code = docker.stream(
+            "build", "--tag", f"odooupgrader:{version}", "--iidfile", image_id_file, build_dir,
+            on_line=on_line,
+        )  # fmt: skip
+        if code != 0:
+            raise UpgradeError(f"Building the Odoo {version} image failed:\n" + "\n".join(tail))
+        with open(image_id_file) as f:
+            return f.read().strip()
+
+    def count_migration_scripts(self, version: str, image: str) -> int:
+        """Number of migration scripts in an image, making sure the essential ones exist."""
+        scripts = docker.run(
+            "run", "--rm", "--entrypoint", "find", image,
+            SCRIPTS_DIR, "-name", "*-migration.py",
+        ).stdout.split()  # fmt: skip
+        # Every database has `base`, and without its scripts Odoo cannot even load it.
+        if not any(script.startswith(f"{SCRIPTS_DIR}/base/") for script in scripts):
+            raise UpgradeError(
+                f"OpenUpgrade cannot upgrade databases to {version} yet: the migration of the "
+                "'base' module has not been published. Nothing was upgraded to this version. "
+                "Try again later, the current state of OpenUpgrade is checked on every run."
+            )
+        return len(scripts)
+
+    def check_target_ready(self) -> None:
+        """Find out before the first step, not after hours, that the last one cannot work."""
+        self._say(f"Checking whether OpenUpgrade is ready for {self.target_version}...")
+        self.last_image = self.build_image(self.target_version, with_addons=False)
+        self.count_migration_scripts(self.target_version, self.last_image)
+
+    def _container_line(self, line: str) -> None:
+        logger.debug(line)
+        if self.verbose:
+            console.print(line, style="dim", markup=False, highlight=False)
+
+    def _open_filestore(self, image: str) -> None:
+        """Let both the container user and the host user manage the filestore."""
+        docker.run(
+            "run", "--rm", "--user", "root", "--entrypoint", "chmod",
+            *docker.bind(self._work_path("filestore"), "/filestore"),
+            image, "-R", "a+rwX", "/filestore",
+        )  # fmt: skip
+
+    def _run_odoo(self, image: str, args: List[str], mounts: List[str]) -> Dict[str, int]:
+        """Run Odoo to completion, writing its log to odoo.log. Returns counts per level."""
+        counts = {"WARNING": 0, "ERROR": 0, "CRITICAL": 0}
+        tail: Deque[str] = deque(maxlen=30)
+
+        with open(self.log_path, "a", encoding="utf-8") as log:
+
+            def on_line(line: str) -> None:
+                log.write(line + "\n")
+                tail.append(line)
+                match = LOG_LEVEL.match(line)
+                if match:
+                    counts[match.group(1)] += 1
+                self._container_line(line)
+
+            code = docker.stream(
+                "run", "--rm", "--name", self.odoo_container, "--network", self.network,
+                "--env", f"HOST={self.db_container}",
+                "--env", "POSTGRES_USER=odoo",
+                "--env", "POSTGRES_PASSWORD=odoo",
+                *docker.bind(
+                    self._work_path("filestore"), f"/var/lib/odoo/filestore/{DATABASE}"
+                ),
+                *mounts, image, "odoo", *args,
+                on_line=on_line,
+            )  # fmt: skip
+        if code != 0:
+            if not self.verbose:
+                console.print("\n".join(tail), style="dim", markup=False, highlight=False)
+            raise UpgradeError(f"Odoo exited with code {code}. Full log: {self.log_path}")
+        return counts
+
+    def run_upgrade_step(self, version: str) -> None:
+        started = time.monotonic()
+        is_final = version == self.target_version
+        with_addons = is_final and bool(self.custom_modules)
+        step: Dict[str, Any] = {"to": version, "status": "failed"}
+        self.report["steps"].append(step)
+
+        with console.status(f"[bold magenta]Upgrading to {version}: building image..."):
+            image = self.last_image = self.build_image(version, with_addons)
+        step["migration_scripts"] = self.count_migration_scripts(version, image)
+
+        addons_path = "/opt/openupgrade"
+        load = ["base", "web", "openupgrade_framework"]
+        mounts: List[str] = []
+        if with_addons:
+            addons_path += ",/mnt/custom-addons"
+            load += self.custom_modules
+            mounts = docker.bind(self._work_path("addons"), "/mnt/custom-addons", readonly=True)
+        args = [
+            "--database", DATABASE,
+            f"--addons-path={addons_path}",
+            f"--load={','.join(load)}",
+            "--update=all",
+            "--stop-after-init",
+            "--log-level=info",
+            f"--upgrade-path={SCRIPTS_DIR}",
+        ]  # fmt: skip
+
+        with console.status(f"[bold magenta]Upgrading to {version}: running OpenUpgrade..."):
+            self._open_filestore(image)
+            counts = self._run_odoo(image, args, mounts)
+            self._open_filestore(image)
+
+        reached = self.get_current_version()
+        if parse_major(reached) != parse_major(version):
+            raise UpgradeError(
+                f"Odoo finished without error but the database is still at {reached}. "
+                f"Full log: {self.log_path}"
+            )
+        pending = self._query(
+            "SELECT name FROM ir_module_module "
+            "WHERE state IN ('to upgrade', 'to install', 'to remove') ORDER BY name"
+        ).split()
+        step.update(
+            status="success",
+            seconds=round(time.monotonic() - started),
+            log_errors=counts["ERROR"] + counts["CRITICAL"],
+            log_warnings=counts["WARNING"],
+            modules_not_upgraded=pending,
+        )
+        self._say(
+            f"Upgrade to {version} done in {step['seconds']}s "
+            f"({step['log_errors']} errors, {step['log_warnings']} warnings logged).",
+            "green",
+        )
+        if pending:
+            self._warn(f"modules not upgraded (code missing?): {', '.join(pending)}")
+
+    def neutralize_database(self) -> None:
+        self._say("Neutralizing database...")
+        self._run_odoo(self.last_image, ["neutralize", "--database", DATABASE], [])
+
+    # Result
+
+    def write_package(self, name: str) -> str:
+        """Write the current database and filestore as an Odoo backup."""
+        path = os.path.join(self.output_dir, name)
+        partial = self._work_path(name)
+        self._say(f"Creating {name}...")
+        with zipfile.ZipFile(
+            partial, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False
+        ) as archive:
+
+            def copy(dump: IO[bytes]) -> None:
+                # Streamed: an uncompressed dump on disk can be several times the package.
+                with archive.open("dump.sql", "w", force_zip64=True) as entry:
+                    shutil.copyfileobj(dump, entry, CHUNK_SIZE)
+
+            docker.pipe(
+                "exec", self.db_container, "pg_dump", "--no-owner", "-U", "odoo", DATABASE,
+                copy=copy,
+            )  # fmt: skip
+            filestore = self._work_path("filestore")
+            for parent, _, files in os.walk(filestore):
+                for file in files:
+                    file_path = os.path.join(parent, file)
+                    relative = os.path.relpath(file_path, filestore)
+                    archive.write(file_path, os.path.join("filestore", relative))
+        os.replace(partial, path)
+        return path
+
+    def write_report(self) -> None:
+        with open(os.path.join(self.output_dir, "report.json"), "w", encoding="utf-8") as f:
+            json.dump(self.report, f, indent=2)
+
+    def cleanup(self) -> None:
+        logger.info("Cleaning up...")
         try:
-            clean_ver = ver_str.strip()
-            return version.parse(clean_ver)
-        except Exception:
-            return version.parse("0.0")
+            for container in (self.odoo_container, self.db_container):
+                docker.run("rm", "--force", "--volumes", container, check=False)
+            docker.run("volume", "rm", "--force", self.db_volume, check=False)
+            docker.run("network", "rm", self.network, check=False)
+            if self.last_image and sys.platform != "win32":
+                # A step that failed half-way leaves files owned by the container user.
+                self._open_filestore(self.last_image)
+        except (OSError, UpgradeError) as e:
+            self._warn(f"Docker cleanup was incomplete: {e}")
+        shutil.rmtree(self.work_dir, ignore_errors=True)
+        if os.path.exists(self.work_dir):
+            self._warn(f"could not remove {self.work_dir}")
 
-    def generate_next_version(self, current: str) -> str:
-        """Calculates next major version (e.g. 15.0 -> 16.0)."""
+    def run(self) -> str:
+        """Run the whole upgrade and return the path of the resulting package.
+
+        Raises UpgradeError when the upgrade cannot be completed.
+        """
+        self.validate()
+        started = time.monotonic()
+        self.report = {
+            "status": "failed",
+            "source": redact_url(self.source),
+            "target_version": self.target_version,
+            "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "steps": [],
+        }
         try:
-            major = int(current.split('.')[0])
-            return f"{major + 1}.0"
-        except Exception:
-            v = version.parse(current)
-            return f"{v.major + 1}.0"
-
-    def run_upgrade_step(self, target_version: str) -> bool:
-        """Builds and runs the OpenUpgrade container."""
-        logger.info(f"Preparing upgrade step to version {target_version}")
-
-        is_final_step = (target_version == self.target_version)
-
-        extra_addons_cmds = ""
-        extra_addons_path_arg = ""
-        custom_modules_load = ""
-
-        if self.extra_addons:
-            # Force cache invalidation so COPY instructions run every time
-            with open(os.path.join(self.custom_addons_dir, ".build_timestamp"), "w") as f:
-                f.write(str(time.time()))
-
-            # Optimized Layering: Copy reqs first, then pip, then code
-            extra_addons_cmds = """
-RUN mkdir -p /mnt/custom-addons
-COPY --chown=odoo:odoo ./output/custom_addons/requirements.txt /mnt/custom-addons/requirements.txt
-RUN pip3 install --no-cache-dir -r /mnt/custom-addons/requirements.txt
-COPY --chown=odoo:odoo ./output/custom_addons/ /mnt/custom-addons/
-"""
-
-            if is_final_step:
-                logger.info("Target version reached. Injecting custom addons path and modules.")
-                extra_addons_path_arg = ",/mnt/custom-addons"
-                custom_modules_load = self._get_custom_module_names()
-            else:
-                logger.info("Intermediate version. Skipping custom addons loading.")
-
-        dockerfile_content = f"""
-FROM odoo:{target_version}
-USER root
-RUN apt-get update && apt-get install -y git && rm -rf /var/lib/apt/lists/*
-RUN git clone https://github.com/OCA/OpenUpgrade.git --depth 1 --branch {target_version} /mnt/extra-addons
-RUN if pip3 install --help | grep -q -- '--break-system-packages'; then \
-        pip3 install --break-system-packages --no-cache-dir -r /mnt/extra-addons/requirements.txt; \
-    else \
-        pip3 install --no-cache-dir -r /mnt/extra-addons/requirements.txt; \
-    fi
-
-{extra_addons_cmds}
-
-USER odoo
-"""
-        with open("Dockerfile", "w", newline='\n') as f:
-            f.write(dockerfile_content.strip())
-
-        compose_content = f"""
-services:
-  odoo-openupgrade:
-    image: odoo-openupgrade
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: odoo-openupgrade
-    environment:
-      - HOST=db-odooupgrade
-      - POSTGRES_USER=odoo
-      - POSTGRES_PASSWORD=odoo
-    networks:
-      - odooupgrade-connection
-    volumes:
-      - ./output/filestore:/var/lib/odoo/filestore/database
-      - ./output:/var/log/odoo
-    restart: "no"
-    entrypoint: /entrypoint.sh
-    command: >
-      odoo -d database
-      --upgrade-path=/mnt/extra-addons/openupgrade_scripts/scripts
-      --addons-path=/mnt/extra-addons{extra_addons_path_arg}
-      --update all
-      --stop-after-init
-      --load=base,web,openupgrade_framework{custom_modules_load}
-      --log-level=info
-      --logfile=/var/log/odoo/odoo.log
-networks:
-  odooupgrade-connection:
-    external: true
-    name: odooupgrade-connection
-"""
-        with open("odoo-upgrade-composer.yml", "w", newline='\n') as f:
-            f.write(compose_content.strip())
-
-        self._run_cmd(["docker", "rm", "-f", "odoo-openupgrade"], check=False, capture_output=True)
-
-        cmd_up = self.compose_cmd + ["-f", "odoo-upgrade-composer.yml", "up", "--build", "--abort-on-container-exit"]
-
-        with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                TimeElapsedColumn(),
-                console=console
-        ) as progress:
-            task = progress.add_task(f"[bold magenta]Upgrading to {target_version}...", total=None)
-
-            try:
-                process = subprocess.Popen(
-                    cmd_up,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                    universal_newlines=True
-                )
-
-                while True:
-                    output = process.stdout.readline()
-                    if output == '' and process.poll() is not None:
-                        break
-                    if output:
-                        line = output.strip()
-                        if self.verbose:
-                            console.print(f"[dim]{line}[/dim]")
-                        logger.debug(line)
-
-                stderr_output = process.stderr.read() if process.stderr else ""
-                if stderr_output:
-                    logger.error(f"Container Error Stream: {stderr_output}")
-
-                if process.returncode != 0:
-                    console.print("[bold red]Upgrade process failed.[/bold red]")
-                    logger.error("Upgrade process returned non-zero exit code.")
-                    if not self.verbose and stderr_output:
-                        console.print(stderr_output)
-                    return False
-
-            except Exception as e:
-                console.print(f"[bold red]Error running upgrade:[/bold red] {e}")
-                logger.error(f"Exception during upgrade subprocess: {e}")
-                return False
-
-        try:
-            res = self._run_cmd(["docker", "inspect", "odoo-openupgrade", "--format={{.State.ExitCode}}"],
-                                capture_output=True)
-            exit_code = int(res.stdout.strip())
-            logger.info(f"Container exit code: {exit_code}")
-
-            if exit_code == 0:
-                console.print(f"[green]Upgrade to {target_version} successful.[/green]")
-                self._run_cmd(self.compose_cmd + ["-f", "odoo-upgrade-composer.yml", "down"], check=False)
-                return True
-            else:
-                console.print(f"[bold red]Container exited with code {exit_code}[/bold red]")
-                return False
-        except Exception as e:
-            logger.error(f"Error checking exit code: {e}")
-            return False
-
-    def finalize_package(self):
-        """Dumps final database and zips it."""
-        console.print("[blue]Creating final package...[/blue]")
-        logger.info("Creating final package...")
-
-        dump_cmd = ["docker", "exec", "db-odooupgrade", "pg_dump", "-U", "odoo", "database"]
-        try:
-            with open(os.path.join(self.output_dir, "dump.sql"), "w") as f:
-                subprocess.run(dump_cmd, stdout=f, check=True)
-        except Exception as e:
-            logger.error(f"Failed to dump database: {e}")
-            raise
-
-        zip_name = os.path.join(self.output_dir, "upgraded.zip")
-        with zipfile.ZipFile(zip_name, 'w', zipfile.ZIP_DEFLATED) as zipf:
-            zipf.write(os.path.join(self.output_dir, "dump.sql"), "dump.sql")
-
-            if os.path.exists(self.filestore_dir):
-                for root, _, files in os.walk(self.filestore_dir):
-                    for file in files:
-                        file_path = os.path.join(root, file)
-                        arcname = os.path.relpath(file_path, self.output_dir)
-                        zipf.write(file_path, arcname)
-
-        console.print(f"[bold green]Upgrade Complete! Package available at: {zip_name}[/bold green]")
-        logger.info(f"Upgrade Complete. Package: {zip_name}")
-        os.remove(os.path.join(self.output_dir, "dump.sql"))
-
-    def cleanup_artifacts(self):
-        """Removes source folder and extracted filestore."""
-        logger.info("Cleaning up artifacts...")
-        self._cleanup_dir(self.source_dir)
-        self._cleanup_dir(self.filestore_dir)
-        self._cleanup_dir(self.custom_addons_dir)
-
-    def cleanup(self):
-        """Docker cleanup."""
-        console.print("[dim]Cleaning up Docker environment...[/dim]")
-        logger.info("Cleaning up Docker environment...")
-        if os.path.exists("db-composer.yml"):
-            self._run_cmd(self.compose_cmd + ["-f", "db-composer.yml", "down", "-v"], check=False)
-
-        for f in ["Dockerfile", "odoo-upgrade-composer.yml", "db-composer.yml"]:
-            if os.path.exists(f):
-                os.remove(f)
-
-    def run(self):
-        try:
-            logger.info("Starting OdooUpgrader...")
-            if self.target_version not in self.VALID_VERSIONS:
-                console.print(f"[bold red]Invalid version. Supported: {self.VALID_VERSIONS}[/bold red]")
-                sys.exit(1)
-
-            self.validate_source_accessibility()
             self.prepare_environment()
-            self.process_extra_addons()
-
-            self.create_db_compose_file()
-
-            self._run_cmd(self.compose_cmd + ["-f", "db-composer.yml", "up", "-d"])
-            self.wait_for_db()
-
-            local_source = self.download_or_copy_source()
-            file_type = self.process_source_file(local_source)
-
-            if local_source != self.source and os.path.exists(local_source):
-                os.remove(local_source)
-
-            self.restore_database(file_type)
-
-            current_ver_str = self.get_current_version()
-            if not current_ver_str:
-                console.print("[bold red]Could not determine database version.[/bold red]")
-                logger.error("Could not determine database version")
-                sys.exit(1)
-
-            console.print(f"[bold blue]Current Database Version: {current_ver_str}[/bold blue]")
-            logger.info(f"Current Database Version: {current_ver_str}")
-
-            current_ver = self.get_version_info(current_ver_str)
-            target_ver = self.get_version_info(self.target_version)
-            min_ver = self.get_version_info("10.0")
-
-            if current_ver < min_ver:
-                console.print("[bold red]Source database version is below 10.0. Not supported.[/bold red]")
-                sys.exit(1)
-
-            while True:
-                current_ver = self.get_version_info(current_ver_str)
-
-                if current_ver.major == target_ver.major:
-                    console.print("[green]Target version reached![/green]")
-                    self.finalize_package()
-                    self.cleanup_artifacts()
-                    break
-                elif current_ver.major > target_ver.major:
-                    console.print("[yellow]Current version is already higher than target.[/yellow]")
-                    self.finalize_package()
-                    self.cleanup_artifacts()
-                    break
-                else:
-                    next_ver_str = self.generate_next_version(current_ver_str)
-
-                    if not self.run_upgrade_step(next_ver_str):
-                        console.print("[bold red]Aborting sequence.[/bold red]")
-                        sys.exit(1)
-
-                    current_ver_str = self.get_current_version()
-                    console.print(f"[blue]Database is now at version: {current_ver_str}[/blue]")
-
-        except KeyboardInterrupt:
-            console.print("[bold red]Operation cancelled by user.[/bold red]")
-            logger.info("Operation cancelled by user")
-        except Exception as e:
-            console.print(f"[bold red]Unexpected error:[/bold red] {e}")
-            logger.exception("Unexpected error")
+            if self.target_version in EXPERIMENTAL_VERSIONS:
+                self.check_target_ready()
+            if self.extra_addons:
+                self._say("Processing custom addons...")
+                self.custom_modules = prepare_addons(
+                    self.extra_addons, self._work_path("addons"), self.work_dir, console
+                )
+            source = self.prepare_source()
+            self.start_database(source)
+            self.restore_database(source)
+            self._upgrade_to_target()
+            if self.neutralize:
+                self.neutralize_database()
+            package = self.write_package("upgraded.zip")
+            self.report.update(status="success", package=package)
+        except UpgradeError as e:
+            self.report["error"] = str(e)
+            raise
         finally:
-            self.cleanup()
+            self.report["seconds"] = round(time.monotonic() - started)
+            if self.work_dir:
+                self.write_report()
+                self.cleanup()
+        self._say(f"Upgrade complete! Package available at: {package}", "bold green")
+        return package
+
+    def _upgrade_to_target(self) -> None:
+        current = self.get_current_version()
+        self.report["source_version"] = current
+        self._say(f"Current database version: {current}", "bold blue")
+        major, target = parse_major(current), parse_major(self.target_version)
+        if major < MIN_SOURCE_MAJOR:
+            raise UpgradeError(
+                f"The database is at {major}.0; the oldest supported source is "
+                f"{MIN_SOURCE_MAJOR}.0. Older OpenUpgrade releases are full Odoo forks that "
+                "have to be run manually."
+            )
+        if major >= target:
+            raise UpgradeError(
+                f"The database is already at {major}.0, nothing to upgrade to {target}.0."
+            )
+        for step in range(major + 1, target + 1):
+            self.run_upgrade_step(f"{step}.0")
+            if self.checkpoints and step != target:
+                self.write_package(f"checkpoint-{step}.0.zip")

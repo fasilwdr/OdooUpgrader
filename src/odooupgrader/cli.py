@@ -1,73 +1,105 @@
-import click
 import logging
-from rich.logging import RichHandler
+import sys
+
+import click
+from rich.console import Console
+from rich.markup import escape
+
+from . import __version__
 from .core import OdooUpgrader
-
-# Configure Base Logging with Rich Handler for Console
-logging.basicConfig(
-    level="INFO",
-    format="%(message)s",
-    datefmt="[%X]",
-    handlers=[RichHandler(rich_tracebacks=True, show_level=False, show_path=False)]
-)
+from .errors import UpgradeError
 
 
-@click.command()
+@click.command(context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
     "--source",
     required=True,
-    help="Path to local .zip/.dump file or URL"
+    help="Database to upgrade: path or URL of a .zip, .dump, .sql or .sql.gz file",
 )
 @click.option(
     "--version",
     required=True,
     type=click.Choice(OdooUpgrader.VALID_VERSIONS),
-    help="Target Odoo version"
+    help="Target Odoo version (20.0 is experimental)",
 )
 @click.option(
     "--extra-addons",
-    required=False,
-    help="Custom addons location: can be a local folder, a local .zip file, or a URL to a .zip file."
+    help="Custom addons location: a local folder, a local .zip file, or a URL to a .zip file",
 )
 @click.option(
-    "--verbose",
-    is_flag=True,
-    help="Enable verbose logging"
+    "--output-dir",
+    type=click.Path(file_okay=False),
+    default="output",
+    show_default=True,
+    help="Where to write the upgraded package, the Odoo log and the report",
 )
 @click.option(
     "--postgres-version",
-    default="13",
-    help="PostgreSQL version for the database container (default: 13)"
+    help="PostgreSQL version for the database container (default: chosen automatically)",
 )
 @click.option(
-    "--log-file",
-    type=click.Path(),
-    help="Path to log file"
+    "--checkpoints",
+    is_flag=True,
+    help="Save a package after each intermediate version, usable as --source to resume",
 )
-def main(source, version, extra_addons, verbose, postgres_version, log_file):
+@click.option(
+    "--neutralize",
+    is_flag=True,
+    help="Neutralize the result for testing: no emails, crons or payments (target 16.0+)",
+)
+@click.option("--verbose", is_flag=True, help="Show the Docker and Odoo output")
+@click.option("--log-file", type=click.Path(dir_okay=False), help="Path to log file")
+@click.version_option(__version__, "-V", "--tool-version", prog_name="odooupgrader")
+def main(
+    source,
+    version,
+    extra_addons,
+    output_dir,
+    postgres_version,
+    checkpoints,
+    neutralize,
+    verbose,
+    log_file,
+):
     """
     Odoo Database Upgrade Tool.
 
     Automates the upgrade of an Odoo database (zip or dump)
     to a target version using OCA/OpenUpgrade.
     """
+    logger = logging.getLogger("odooupgrader")
+    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.propagate = False
     if log_file:
-        file_handler = logging.FileHandler(log_file)
-        file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
-        file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+        handler: logging.Handler = logging.FileHandler(log_file, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    else:
+        handler = logging.NullHandler()
+    logger.addHandler(handler)
 
-        logger = logging.getLogger("odooupgrader")
-        logger.addHandler(file_handler)
-        logger.setLevel(logging.DEBUG if verbose else logging.INFO)
-
-    upgrader = OdooUpgrader(
-        source=source,
-        target_version=version,
-        extra_addons=extra_addons,
-        verbose=verbose,
-        postgres_version=postgres_version
-    )
-    upgrader.run()
+    errors = Console(stderr=True)
+    try:
+        OdooUpgrader(
+            source=source,
+            target_version=version,
+            extra_addons=extra_addons,
+            verbose=verbose,
+            postgres_version=postgres_version,
+            output_dir=output_dir,
+            checkpoints=checkpoints,
+            neutralize=neutralize,
+        ).run()
+    except UpgradeError as e:
+        logger.error(str(e))
+        errors.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        logger.info("Operation cancelled by user")
+        errors.print("[bold red]Operation cancelled by user.[/bold red]")
+        sys.exit(130)
+    except Exception:
+        logger.exception("Unexpected error")
+        raise
 
 
 if __name__ == "__main__":

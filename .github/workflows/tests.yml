@@ -1,0 +1,54 @@
+name: Tests
+
+on:
+  push:
+    branches: [ "main", "dev" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]" build twine
+      - run: black --check src tests
+      - run: mypy src
+      - run: shellcheck tests/integration/*.sh
+      - run: python -m build && twine check --strict dist/*
+
+  unit:
+    name: ${{ matrix.os }} - Py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+        python-version: [ "3.9", "3.10", "3.11", "3.12", "3.13", "3.14" ]
+        # There is no Python 3.9 build for the Ubuntu release behind ubuntu-latest.
+        exclude:
+          - { os: ubuntu-latest, python-version: "3.9" }
+        include:
+          - { os: ubuntu-24.04, python-version: "3.9" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install . pytest
+      - run: odooupgrader --help
+      - run: pytest
