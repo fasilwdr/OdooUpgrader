@@ -275,6 +275,11 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 📈 Changelog
 
+### Version 0.4.1
+
+- 🔧 Maintenance release; the tool itself is unchanged from 0.4.0
+- ✅ The Odoo 20.0 integration test no longer fails while OpenUpgrade has not published its upgrade scripts
+
 ### Version 0.4.0
 
 - 🧪 Added experimental support for Odoo 20.0, usable once OpenUpgrade publishes its scripts (see [Supported Versions](#-supported-versions))
